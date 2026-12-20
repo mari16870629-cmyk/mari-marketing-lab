@@ -1,5 +1,5 @@
 'use strict';
-let SHEET='';
+
 const TABS=['日報','競合研究','実践','発信アイデア'];
 const STATE='学習記録';
 const STATE_HEADERS=['日時','記録ID','種類','値','操作ID'];
@@ -11,13 +11,12 @@ const category=r=>r['カテゴリー']||({'ポジショニング':'差別化','J
 const key=(type,r)=>JSON.stringify([type,dateOf(r),r['テーマ']||r['アクション']||r['原投稿URL']||r['発信者']||'']);
 const emptyDB=()=>Object.fromEntries(TABS.map(t=>[t,[]]));
 const storage={get(k,f){try{return JSON.parse(localStorage.getItem(k))??f}catch{return f}},set(k,v){localStorage.setItem(k,JSON.stringify(v))}};
-let DB=storage.get('mari-db',emptyDB()),states=storage.get('mari-state',{}),pending=storage.get('mari-pending',[]);
-let tab='日報',mode='all',token='',clientId=storage.get('mari-client',''),busy=false,installPrompt;
-SHEET=storage.get('mari-sheet','');
+let DB=emptyDB(),states=storage.get('mari-encrypted-learning-v1',{});
+let tab='日報',mode='all',busy=false,installPrompt;
 let connected=false,activeDetail=null,syncQueue=Promise.resolve();
 const fields=['q','from','to','theme','category','author','media'];
 function notice(message=''){$('message').hidden=!message;$('message').textContent=message}
-function persist(){storage.set('mari-db',DB);storage.set('mari-state',states);storage.set('mari-pending',pending)}
+function persist(){storage.set('mari-encrypted-learning-v1',states)}
 function records(t){return [...(DB[t]||[])].sort((a,b)=>dateOf(b).localeCompare(dateOf(a)))}
 function state(t,r){return states[key(t,r)]||{}}
 function link(v){try{const u=new URL(v);if(['https:','http:'].includes(u.protocol))return '<a href="'+esc(u.href)+'" target="_blank" rel="noopener noreferrer">原投稿・資料を開く</a>'}catch{}return esc(v)}
@@ -74,7 +73,7 @@ function render(){
     const groups=Object.groupBy?Object.groupBy(visible,r=>r['マーケティング原理']||'未分類'):visible.reduce((g,r)=>{(g[r['マーケティング原理']||'未分類']??=[]).push(r);return g},{});
     $('items').innerHTML=Object.entries(groups).map(([principle,rows])=>'<article class="card"><h3>'+esc(principle)+'</h3><p>'+rows.length+'件の研究日報</p>'+rows.map(r=>'<button class="open" data-action="open" data-index="'+visible.indexOf(r)+'">'+esc(dateOf(r)+'　'+r['テーマ'])+'</button>').join('')+'</article>').join('');
   }else $('items').innerHTML=visible.map((r,i)=>card(tab,r,i)).join('');
-  if(!visible.length)$('items').innerHTML='<div class="empty">該当する記録はありません。'+(!reports.length?' Google接続またはバックアップの読み込みを行ってください。':'')+'</div>';
+  if(!visible.length)$('items').innerHTML='<div class="empty">該当する記録はありません。'+(!reports.length?' 専用鍵を登録するか、「更新」を押してください。':'')+'</div>';
 }
 function openDetail(t,r){
   activeDetail={t,r};let html='<div class="date">'+esc(dateOf(r))+'</div><h2>'+esc(title(t,r))+'</h2><p class="pill">'+esc(label(t,r))+'</p>'+details(detailFields(t,r));
@@ -90,85 +89,88 @@ function openDetail(t,r){
   if($('practiceForm'))$('practiceForm').onsubmit=async e=>{e.preventDefault();await update(t,r,'practice',Object.fromEntries(new FormData(e.target)));$('detail').close()};
 }
 async function update(t,r,kind,value){
-  const id=key(t,r),event=[new Date().toISOString(),id,kind,JSON.stringify(value),crypto.randomUUID()];
-  (states[id]??={})[kind]=value;pending.push(event);
-  try{persist();render();if(connected)await queueFlush();else notice('端末に保存しました。Google接続時に同期します。')}catch(e){notice('保存または同期に失敗しました。再試行してください。 '+e.message)}
+  const id=key(t,r);
+  (states[id]??={})[kind]=value;
+  try{persist();render();notice('この端末に学習記録を保存しました。');}catch(e){notice('学習記録の保存に失敗しました。 '+e.message)}
 }
 function act(e){
   const b=e.target.closest('[data-action]');if(!b){const card=e.target.closest('[data-card]');if(card&&!e.target.closest('a,button,input,select,textarea'))openDetail(tab,visible[Number(card.dataset.card)]);return}
   const i=Number(b.dataset.index),t=i===-1?activeDetail.t:tab==='講義'?'日報':tab,r=i===-1?activeDetail.r:visible[i];if(!r)return;
   if(b.dataset.action==='open')openDetail(t,r);else{const kind=b.dataset.action;update(t,r,kind,!state(t,r)[kind]);if(i===-1)openDetail(t,r)}
 }
-function rowsToObjects(rows){const [headers=[],...rest]=rows||[];return rest.filter(row=>row.some(Boolean)).map(row=>Object.fromEntries(headers.filter(Boolean).map(h=>[h,row[headers.indexOf(h)]??''])))}
-function applyEvents(rows){
-  states={};for(const row of [...rows,...pending]){try{if(row.length>=5)(states[row[1]]??={})[row[2]]=JSON.parse(row[3])}catch{}}
+const b64=encoded=>Uint8Array.from(atob(encoded),c=>c.charCodeAt(0));
+const utf8=new TextEncoder();
+let keyJwk=storage.get('mari-private-key-v1',null),privateKey=null;
+async function publicJson(path){
+  const response=await fetch(path,{cache:'no-store'});
+  if(!response.ok)throw Error('研究データの取得に失敗しました（'+response.status+'）');
+  return response.json();
 }
-async function api(path='',options={}){
-  const res=await fetch('https://sheets.googleapis.com/v4/spreadsheets/'+SHEET+path,{...options,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'}});
-  const body=await res.json();if(!res.ok){if(res.status===401){connected=false;token='';$('connection').textContent='再接続してください'}throw Error(body.error?.message||'Googleエラー '+res.status)}return body;
+async function loadKey(jwk){
+  const publicKey=await publicJson('./public-key.json');
+  if(!jwk||jwk.kty!=='RSA'||!jwk.d||jwk.n!==publicKey.n||jwk.e!==publicKey.e)throw Error('この研究室専用の鍵ファイルではありません。');
+  return crypto.subtle.importKey('jwk',jwk,{name:'RSA-OAEP',hash:'SHA-256'},false,['decrypt']);
 }
-async function values(name){return (await api('/values/'+encodeURIComponent("'"+name+"'")+'?valueRenderOption=FORMATTED_VALUE')).values||[]}
-async function ensureState(){
-  const {sheets=[]}=await api('?fields=sheets(properties(title))');
-  if(!sheets.some(s=>s.properties.title===STATE)){
-    try{await api(':batchUpdate',{method:'POST',body:JSON.stringify({requests:[{addSheet:{properties:{title:STATE,gridProperties:{frozenRowCount:1}}}}]})})}catch(e){const retry=await api('?fields=sheets(properties(title))');if(!retry.sheets.some(s=>s.properties.title===STATE))throw e}
-  }
-  const rows=await values(STATE);
-  if(!rows.length)await api('/values/'+encodeURIComponent("'"+STATE+"'!A1:E1")+'?valueInputOption=RAW',{method:'PUT',body:JSON.stringify({values:[STATE_HEADERS]})});
-  else if(JSON.stringify(rows[0])!==JSON.stringify(STATE_HEADERS))throw Error('学習記録シートの見出しが一致しません。');
-}
-async function flush(){
-  if(!pending.length)return;
-  await ensureState();const rows=await values(STATE),known=new Set(rows.slice(1).map(r=>r[4])),batch=pending.filter(r=>!known.has(r[4]));
-  if(batch.length)await api('/values/'+encodeURIComponent("'"+STATE+"'!A:E")+':append?valueInputOption=RAW&insertDataOption=INSERT_ROWS',{method:'POST',body:JSON.stringify({values:batch})});
-  const committed=new Set([...known,...batch.map(r=>r[4])]);pending=pending.filter(r=>!committed.has(r[4]));
-  applyEvents((await values(STATE)).slice(1));persist();render();notice('Googleシートに同期しました。');
-}
-function queueFlush(){
-  syncQueue=syncQueue.catch(()=>{}).then(flush);
-  return syncQueue;
+async function decrypt(entry){
+  const raw=await crypto.subtle.decrypt({name:'RSA-OAEP'},privateKey,b64(entry.key));
+  const aes=await crypto.subtle.importKey('raw',raw,'AES-GCM',false,['decrypt']);
+  const clear=await crypto.subtle.decrypt({name:'AES-GCM',iv:b64(entry.iv),additionalData:utf8.encode(entry.date)},aes,b64(entry.ciphertext));
+  const data=JSON.parse(new TextDecoder().decode(clear));
+  if(!TABS.every(t=>Array.isArray(data[t])))throw Error('日報の形式が不正です。');
+  return data;
 }
 async function refresh(){
-  if(!token){notice('Google接続を行ってから更新してください。');return}
-  if(busy)return;busy=true;$('connection').textContent='読み込み中…';$('refresh').disabled=true;
-  try{const result=await Promise.all(TABS.map(values));DB=Object.fromEntries(TABS.map((t,i)=>[t,rowsToObjects(result[i])]));
-    const meta=await api('?fields=sheets(properties(title))');const hasState=meta.sheets.some(s=>s.properties.title===STATE);
-    applyEvents(hasState?(await values(STATE)).slice(1):[]);connected=true;await queueFlush();persist();render();$('connection').textContent='Googleシート接続済み';notice('最新の研究データを読み込みました。');
-  }catch(e){notice('更新できませんでした。保存済みデータを表示します。 '+e.message);$('connection').textContent='更新エラー';}finally{busy=false;$('refresh').disabled=false}
+  if(busy)return;
+  if(!keyJwk){notice('最初に「専用鍵を登録」を押して、専用鍵ファイルを選んでください。');return}
+  busy=true;$('refresh').disabled=true;$('connection').textContent='研究日報を読み込み中…';
+  try{
+    privateKey??=await loadKey(keyJwk);
+    const archive=await publicJson('./research-data.json');
+    if(archive.version!==1||!Array.isArray(archive.entries))throw Error('研究日報のファイル形式が不正です。');
+    const fresh=emptyDB(),seen=new Set();
+    for(const entry of archive.entries){
+      if(seen.has(entry.date))continue;
+      seen.add(entry.date);
+      const report=await decrypt(entry);
+      for(const t of TABS)fresh[t].push(...report[t]);
+    }
+    DB=fresh;render();$('connection').textContent='最新の日報を表示中';notice('');
+  }catch(e){$('connection').textContent='読み込みエラー';notice('日報を読み込めませんでした。鍵と通信を確認して更新してください。 '+e.message);}
+  finally{busy=false;$('refresh').disabled=false}
 }
-function connect(){
-  if(!clientId||!SHEET){notice('Google接続には研究シートURLとクライアントIDの設定が必要です。下の「データの登録・設定」を開いてください。');return}
-  const request=()=>google.accounts.oauth2.initTokenClient({client_id:clientId,scope:'https://www.googleapis.com/auth/spreadsheets',callback:async r=>{if(r.error){notice('Google認証エラー '+r.error);return}token=r.access_token;await refresh()},error_callback:e=>notice('Google認証を完了できませんでした。 '+e.type)}).requestAccessToken({prompt:''});
-  if(window.google?.accounts?.oauth2)request();else notice('認証の準備中です。Google接続ボタンをもう一度押してください。');
-}
-function loadIdentity(){if(!clientId||document.querySelector('#gis'))return;const script=document.createElement('script');script.id='gis';script.src='https://accounts.google.com/gsi/client';script.async=true;script.onerror=()=>notice('Google認証の読み込みに失敗しました。');document.head.append(script)}
 $('items').addEventListener('click',act);$('detailBody').addEventListener('click',act);$('close').onclick=()=>$('detail').close();
 document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{tab=b.dataset.tab;mode='all';document.querySelectorAll('[data-mode]').forEach(x=>x.classList.toggle('active',x.dataset.mode===mode));document.querySelectorAll('[data-tab]').forEach(x=>x.classList.toggle('active',x===b));render()});
 fields.forEach(id=>$(id).addEventListener('input',render));
 $('reset').onclick=()=>{fields.forEach(id=>$(id).value='');render()};
 $('chips').onclick=e=>{const b=e.target.closest('[data-category]');if(b){$('category').value=b.dataset.category;render()}};
 document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>{mode=b.dataset.mode;document.querySelectorAll('[data-mode]').forEach(x=>x.classList.toggle('active',x===b));render()});
-function showSheetLink(){const link=$('sheetLink');link.hidden=!SHEET;if(SHEET)link.href='https://docs.google.com/spreadsheets/d/'+SHEET+'/edit'}
-$('client').value=clientId;
-$('sheet').value=SHEET?'https://docs.google.com/spreadsheets/d/'+SHEET+'/edit':'';
-showSheetLink();
-$('saveClient').onclick=()=>{
-  const match=$('sheet').value.trim().match(/^https:\/\/docs\.google\.com\/spreadsheets\/d\/([A-Za-z0-9_-]+)(?:\/|$)/);
-  const nextClient=$('client').value.trim();
-  if(!match||!/^[A-Za-z0-9_.-]+\.apps\.googleusercontent\.com$/.test(nextClient)){notice('研究シートURLとGoogleクライアントIDを確認してください。');return}
-  if(SHEET&&SHEET!==match[1]){notice('別のシートに接続する場合は、端末データのバックアップと消去を先に行ってください。');return}
-  SHEET=match[1];clientId=nextClient;token='';connected=false;
-  storage.set('mari-sheet',SHEET);storage.set('mari-client',clientId);
-  showSheetLink();loadIdentity();notice('接続設定を保存しました。');
+$('unlock').onclick=()=>{$('keyFile').click()};
+$('keyFile').onchange=async e=>{
+  try{
+    const file=e.target.files[0];if(!file)return;
+    const value=JSON.parse(await file.text());
+    const imported=await loadKey(value.privateKey);
+    storage.set('mari-private-key-v1',value.privateKey);
+    keyJwk=value.privateKey;privateKey=imported;
+    notice('専用鍵を登録しました。');await refresh();
+  }catch(error){notice('鍵を登録できませんでした。 '+error.message);}
 };
-$('connect').onclick=connect;$('refresh').onclick=refresh;
-$('import').onchange=async e=>{try{const file=e.target.files[0];if(!file)return;const data=JSON.parse(await file.text()),source=data.DB||data;
-  if(!TABS.every(t=>Array.isArray(source[t])&&source[t].every(r=>r&&typeof r==='object'&&!Array.isArray(r))))throw Error('4つのシートのJSON形式を確認してください。');
-  DB=source;persist();render();notice('端末にバックアップを読み込みました。')}catch(err){notice('読み込めませんでした。 '+err.message)}};
-$('export').onclick=()=>{const url=URL.createObjectURL(new Blob([JSON.stringify({DB},null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download='mari-research-backup.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)};
-$('clear').onclick=()=>{if(confirm('この端末に保存した研究データと未同期の学習記録を消去しますか？')){['mari-db','mari-state','mari-pending','mari-client','mari-sheet'].forEach(k=>localStorage.removeItem(k));location.reload()}};
+$('refresh').onclick=refresh;
+$('export').onclick=()=>{
+  const url=URL.createObjectURL(new Blob([JSON.stringify({version:1,states},null,2)],{type:'application/json'}));
+  const a=document.createElement('a');a.href=url;a.download='mari-learning-backup.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+};
+$('restore').onchange=async e=>{
+  try{
+    const file=e.target.files[0];if(!file)return;const data=JSON.parse(await file.text());
+    if(data.version!==1||!data.states||typeof data.states!=='object'||Array.isArray(data.states))throw Error('学習記録バックアップ形式を確認してください。');
+    if(!confirm('この端末の学習記録をバックアップ内容で置き換えますか？'))return;
+    states=data.states;persist();render();notice('学習記録を復元しました。');
+  }catch(error){notice('復元できませんでした。 '+error.message);}
+};
+$('clear').onclick=()=>{if(confirm('この端末の専用鍵と学習記録を消去しますか？')){localStorage.removeItem('mari-private-key-v1');localStorage.removeItem('mari-encrypted-learning-v1');location.reload()}};
 window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();installPrompt=e;$('install').hidden=false});
 $('install').onclick=async()=>{if(installPrompt){await installPrompt.prompt();installPrompt=null;$('install').hidden=true}};
-if('serviceWorker'in navigator&&['https:','http:'].includes(location.protocol))navigator.serviceWorker.register('./sw.js').catch(()=>{});
-loadIdentity();render();if(records('日報').length)$('connection').textContent='端末の保存データ';
-
+if('serviceWorker'in navigator&&location.protocol==='https:')navigator.serviceWorker.register('./sw.js').catch(()=>{});
+render();
+if(keyJwk)refresh();
